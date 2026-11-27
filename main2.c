@@ -68,14 +68,6 @@ int main(){
     return 0;
 }
 
-
-
-
-
-
-
-
-
 void print_margin(){
     start_color();
     init_pair(1, COLOR_BLUE, COLOR_BLACK);
