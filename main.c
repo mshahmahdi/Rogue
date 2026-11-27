@@ -4,8 +4,10 @@
 #include <sodium.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 
 #define ACCOUNT_FILE "accounts.tsv"
 #define NAME_MAX_LEN 24
@@ -232,11 +234,272 @@ static void register_account(void)
     }
 }
 
+enum {
+    MAP_W = 44, MAP_H = 14, ROOM_COUNT = 6, MAX_MONSTERS = 8,
+    LAST_FLOOR = 5, MAX_HP = 20, GAME_ROWS = MAP_H + 5, GAME_COLS = 48
+};
+
+typedef struct { int x, y; } Point;
+typedef struct { Point pos; int hp; } Monster;
+typedef struct {
+    char map[MAP_H][MAP_W];
+    bool seen[MAP_H][MAP_W];
+    Monster monsters[MAX_MONSTERS];
+    Point player;
+    int floor, hp, gold, potions;
+} Dungeon;
+
+static bool same_point(Point a, Point b)
+{
+    return a.x == b.x && a.y == b.y;
+}
+
+static int distance(Point a, Point b)
+{
+    return abs(a.x - b.x) + abs(a.y - b.y);
+}
+
+static int direction(int delta)
+{
+    return (delta > 0) - (delta < 0);
+}
+
+static bool walkable(const Dungeon *d, Point p)
+{
+    return p.x > 0 && p.x < MAP_W - 1 && p.y > 0 && p.y < MAP_H - 1 &&
+           d->map[p.y][p.x] != '#';
+}
+
+static Monster *monster_at(Dungeon *d, Point p)
+{
+    for (int i = 0; i < MAX_MONSTERS; ++i) {
+        Monster *m = &d->monsters[i];
+        if (m->hp > 0 && same_point(m->pos, p)) return m;
+    }
+    return NULL;
+}
+
+/* Trace sight through the map, allowing the blocking wall itself to be seen. */
+static bool can_see(const Dungeon *d, Point a, Point b)
+{
+    const int dx = abs(b.x - a.x), dy = abs(b.y - a.y);
+    const int sx = direction(b.x - a.x), sy = direction(b.y - a.y);
+    int error = dx - dy;
+    while (!same_point(a, b)) {
+        const int twice = 2 * error;
+        if (twice > -dy) { error -= dy; a.x += sx; }
+        if (twice < dx) { error += dx; a.y += sy; }
+        if (same_point(a, b)) return true;
+        if (!walkable(d, a)) return false;
+    }
+    return true;
+}
+
+/* A chain of L-shaped corridors guarantees a path between all room centers. */
+static void connect_rooms(Dungeon *d, Point a, Point b)
+{
+    while (a.x != b.x) {
+        d->map[a.y][a.x] = '.';
+        a.x += direction(b.x - a.x);
+    }
+    while (a.y != b.y) {
+        d->map[a.y][a.x] = '.';
+        a.y += direction(b.y - a.y);
+    }
+}
+
+/* Sample eligible floor tiles in one pass, without a retry loop. */
+static bool free_tile(Dungeon *d, Point *chosen)
+{
+    int count = 0;
+    for (int y = 1; y < MAP_H - 1; ++y) {
+        for (int x = 1; x < MAP_W - 1; ++x) {
+            Point p = {x, y};
+            if (d->map[y][x] != '.' || distance(p, d->player) < 4 ||
+                monster_at(d, p)) continue;
+            if (rand() % ++count == 0) *chosen = p;
+        }
+    }
+    return count > 0;
+}
+
+static void generate_floor(Dungeon *d)
+{
+    Point centers[ROOM_COUNT];
+    memset(d->map, '#', sizeof d->map);
+    memset(d->seen, 0, sizeof d->seen);
+    memset(d->monsters, 0, sizeof d->monsters);
+
+    for (int i = 0; i < ROOM_COUNT; ++i) {
+        /* Snake through a 3-by-2 grid so each corridor links neighbors. */
+        const int row = i / 3, col = row ? 5 - i : i;
+        const int x = 1 + col * 14 + rand() % 3;
+        const int y = 1 + row * 6 + rand() % 2;
+        const int w = 7 + rand() % 5, h = 3 + rand() % 2;
+        centers[i] = (Point){x + w / 2, y + h / 2};
+        for (int j = y; j < y + h; ++j) {
+            memset(&d->map[j][x], '.', (size_t)w);
+        }
+        if (i) connect_rooms(d, centers[i - 1], centers[i]);
+    }
+    d->player = centers[0];
+    const Point stairs = centers[ROOM_COUNT - 1];
+    d->map[stairs.y][stairs.x] = '>';
+
+    for (int i = 0; i < 7; ++i) {
+        Point p;
+        if (free_tile(d, &p)) d->map[p.y][p.x] = i < 2 ? '!' : '$';
+    }
+    for (int i = 0; i < MAX_MONSTERS && i < d->floor + 3; ++i) {
+        Point p;
+        if (free_tile(d, &p)) d->monsters[i] = (Monster){p, 3 + d->floor};
+    }
+}
+
+static void draw_dungeon(Dungeon *d, const char *message)
+{
+    for (int y = 0; y < MAP_H; ++y) {
+        for (int x = 0; x < MAP_W; ++x) {
+            const Point p = {x, y};
+            const bool visible = distance(d->player, p) <= 8 &&
+                                 can_see(d, d->player, p);
+            if (visible) d->seen[y][x] = true;
+            chtype tile = ' ';
+            if (visible) {
+                tile = (unsigned char)d->map[y][x];
+                if (monster_at(d, p)) tile = 'g' | A_BOLD;
+                if (same_point(d->player, p)) tile = '@' | A_BOLD;
+            } else if (d->seen[y][x]) {
+                tile = (d->map[y][x] == '#' ? '#' : '.') | A_DIM;
+            }
+            mvaddch(y, x + 1, tile);
+        }
+    }
+    mvprintw(MAP_H, 1, "Floor %d/%d  HP %d/%d  Gold %d  Potions %d",
+             d->floor, LAST_FLOOR, d->hp, MAX_HP, d->gold, d->potions);
+    mvaddnstr(MAP_H + 1, 1, message, COLS - 2);
+    mvaddstr(MAP_H + 2, 1, "Arrows/hjkl: move   p: heal   >: stairs");
+    mvaddstr(MAP_H + 3, 1, ".: wait   Esc: quit run");
+}
+
+static bool enemy_step(Dungeon *d, Monster *m, Point p)
+{
+    if (!walkable(d, p) || same_point(p, d->player) || monster_at(d, p)) return false;
+    m->pos = p;
+    return true;
+}
+
+/* Enemies take one action after a successful player action, not after redraws. */
+static int enemy_turn(Dungeon *d)
+{
+    int damage = 0;
+    for (int i = 0; i < MAX_MONSTERS && d->hp > 0; ++i) {
+        Monster *m = &d->monsters[i];
+        if (m->hp <= 0) continue;
+        const int range = distance(m->pos, d->player);
+        if (range == 1) {
+            const int hit = 1 + (d->floor - 1) / 2;
+            damage += hit;
+            d->hp -= hit;
+        } else if (range <= 6 && can_see(d, m->pos, d->player)) {
+            const Point x_step = {m->pos.x + direction(d->player.x - m->pos.x), m->pos.y};
+            const Point y_step = {m->pos.x, m->pos.y + direction(d->player.y - m->pos.y)};
+            if (!enemy_step(d, m, x_step)) enemy_step(d, m, y_step);
+        }
+    }
+    return damage;
+}
+
+static const char *move_player(Dungeon *d, Point next)
+{
+    Monster *m = monster_at(d, next);
+    if (m) {
+        m->hp -= 2 + rand() % 3;
+        return m->hp <= 0 ? "Goblin defeated." : "You hit the goblin.";
+    }
+    d->player = next;
+    char *tile = &d->map[next.y][next.x];
+    if (*tile == '!') {
+        ++d->potions;
+        *tile = '.';
+        return "You pick up a potion.";
+    }
+    if (*tile == '$') {
+        d->gold += 5;
+        *tile = '.';
+        return "You pick up 5 gold.";
+    }
+    return *tile == '>' ? "Press > to use the stairs." : "";
+}
+
 static void player_screen(const char *name)
 {
-    char title[NAME_MAX_LEN + 10];
-    snprintf(title, sizeof title, "Welcome, %s", name);
-    notice(title, "Dungeon gameplay is not implemented yet.");
+    Dungeon d = {.floor = 1, .hp = MAX_HP, .potions = 1};
+    char message[96];
+    bool won = false;
+    generate_floor(&d);
+    snprintf(message, sizeof message, "%s, find the stairs.", name);
+
+    while (d.hp > 0 && !won) {
+        erase();
+        const bool fits = LINES >= GAME_ROWS && COLS >= GAME_COLS;
+        if (fits) draw_dungeon(&d, message);
+        else mvaddnstr(0, 0, "Resize to 48 x 19 (Esc: quit run)", COLS - 1);
+        refresh();
+        const int key = getch();
+        if (key == 27 || key == ERR) return;
+        if (!fits) continue;
+
+        Point next = d.player;
+        const char *event = "";
+        switch (key) {
+            case KEY_UP:    case 'k': --next.y; break;
+            case KEY_DOWN:  case 'j': ++next.y; break;
+            case KEY_LEFT:  case 'h': --next.x; break;
+            case KEY_RIGHT: case 'l': ++next.x; break;
+            case '.': event = "You wait."; break;
+            case 'p':
+                if (!d.potions || d.hp == MAX_HP) {
+                    snprintf(message, sizeof message, "%s",
+                             d.potions ? "Already at full health." : "No potions left.");
+                    continue;
+                }
+                --d.potions;
+                d.hp += 8;
+                if (d.hp > MAX_HP) d.hp = MAX_HP;
+                event = "You drink a potion.";
+                break;
+            case '>':
+                if (d.map[d.player.y][d.player.x] != '>') {
+                    snprintf(message, sizeof message, "Stand on the stairs first.");
+                } else if (d.floor == LAST_FLOOR) {
+                    won = true;
+                } else {
+                    ++d.floor;
+                    generate_floor(&d);
+                    snprintf(message, sizeof message, "You descend to floor %d.", d.floor);
+                }
+                continue;
+            default: continue;
+        }
+        if (!same_point(next, d.player)) {
+            if (!walkable(&d, next)) {
+                snprintf(message, sizeof message, "A wall blocks the way.");
+                continue;
+            }
+            event = move_player(&d, next);
+        }
+        const int damage = enemy_turn(&d);
+        if (damage) {
+            snprintf(message, sizeof message, "%s%sYou take %d damage.", event,
+                     *event ? " " : "", damage);
+        } else {
+            snprintf(message, sizeof message, "%s", event);
+        }
+    }
+    snprintf(message, sizeof message, "Floor %d/%d | Gold collected: %d",
+             d.floor, LAST_FLOOR, d.gold);
+    notice(won ? "You escaped the dungeon!" : "You fell in the dungeon.", message);
 }
 
 static void login(void)
@@ -270,7 +533,7 @@ static void run_menu(void)
     };
     int selected = REGISTER;
     for (;;) {
-        const bool visible = draw_screen("ROGUE / TERMINAL PROTOTYPE");
+        const bool visible = draw_screen("ROGUE / DUNGEON CRAWLER");
         if (visible) {
             for (int i = 0; i < MENU_COUNT; ++i) {
                 if (i == selected) attron(A_REVERSE);
@@ -304,6 +567,7 @@ int main(void)
     }
     /* Newly created account files are readable only by their owner. */
     umask(S_IRWXG | S_IRWXO);
+    srand((unsigned)time(NULL));
     initscr();
     cbreak();
     noecho();
